@@ -18,10 +18,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -439,43 +442,77 @@ fun CameraStudioScreen(
                         )
                     )
 
-                    // Step 2: Try Preview + VideoCapture cleanly across sources and fallback qualities
+                    val displayRotation = runCatching {
+                        val dm = context.getSystemService(DisplayManager::class.java)
+                        dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation
+                            ?: view.display?.rotation
+                            ?: Surface.ROTATION_0
+                    }.getOrDefault(Surface.ROTATION_0)
+
+                    val previewResolutionSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(
+                            if (chosenQuality == Quality.SD) {
+                                AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                            } else {
+                                AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+                            }
+                        )
+                        .build()
+
+                    val aspectCandidates: List<Int?> = if (chosenQuality == Quality.SD) {
+                        listOf(null)
+                    } else {
+                        listOf(AspectRatio.RATIO_16_9, null)
+                    }
+
+                    // Step 2: Try Preview + VideoCapture cleanly across sources, aspect ratios, and fallback qualities
                     for (capSource in capabilitySources) {
                         for (qs in qualitySelectors) {
-                            val attempt = runCatching {
-                                cameraProvider.unbindAll()
-                                val preview = Preview.Builder().build().also {
-                                    it.surfaceProvider = targetView.surfaceProvider
+                            for (aspect in aspectCandidates) {
+                                val attempt = runCatching {
+                                    cameraProvider.unbindAll()
+                                    val preview = Preview.Builder()
+                                        .setResolutionSelector(previewResolutionSelector)
+                                        .setTargetRotation(displayRotation)
+                                        .build()
+                                        .also {
+                                            it.surfaceProvider = targetView.surfaceProvider
+                                        }
+                                    val recorderBuilder = Recorder.Builder()
+                                        .setVideoCapabilitiesSource(capSource)
+                                        .setQualitySelector(qs)
+                                    if (aspect != null) {
+                                        recorderBuilder.setAspectRatio(aspect)
+                                    }
+                                    val capture = VideoCapture.Builder(recorderBuilder.build())
+                                        .setTargetRotation(displayRotation)
+                                        .build()
+                                    val cam = cameraProvider.bindToLifecycle(
+                                        lifecycleOwner,
+                                        selector,
+                                        preview,
+                                        capture
+                                    )
+                                    Triple(cam, capture, usingFront)
                                 }
-                                val recorder = Recorder.Builder()
-                                    .setVideoCapabilitiesSource(capSource)
-                                    .setQualitySelector(qs)
-                                    .build()
-                                val capture = VideoCapture.withOutput(recorder)
-                                val cam = cameraProvider.bindToLifecycle(
-                                    lifecycleOwner,
-                                    selector,
-                                    preview,
-                                    capture
-                                )
-                                Triple(cam, capture, usingFront)
-                            }
-                            if (attempt.isSuccess) {
-                                val (cam, capture, actualFront) = attempt.getOrThrow()
-                                boundCamera = cam
-                                videoCapture = capture
-                                if (actualFront != isFrontCamera) isFrontCamera = actualFront
-                                cameraUnavailableError = null
-                                if (cam.cameraInfo.hasFlashUnit()) {
-                                    cam.cameraControl.enableTorch(isTorchOn && !actualFront)
+                                if (attempt.isSuccess) {
+                                    val (cam, capture, actualFront) = attempt.getOrThrow()
+                                    boundCamera = cam
+                                    videoCapture = capture
+                                    if (actualFront != isFrontCamera) isFrontCamera = actualFront
+                                    cameraUnavailableError = null
+                                    if (cam.cameraInfo.hasFlashUnit()) {
+                                        cam.cameraControl.enableTorch(isTorchOn && !actualFront)
+                                    } else {
+                                        isTorchOn = false
+                                    }
+                                    boundOk = true
+                                    break
                                 } else {
-                                    isTorchOn = false
+                                    lastError = attempt.exceptionOrNull()
                                 }
-                                boundOk = true
-                                break
-                            } else {
-                                lastError = attempt.exceptionOrNull()
                             }
+                            if (boundOk) break
                         }
                         if (boundOk) break
                     }
@@ -484,9 +521,13 @@ fun CameraStudioScreen(
                     // Step 3: Fallback to Preview only if VideoCapture isn't supported on virtual HAL
                     val previewOnly = runCatching {
                         cameraProvider.unbindAll()
-                        val preview = Preview.Builder().build().also {
-                            it.surfaceProvider = targetView.surfaceProvider
-                        }
+                        val preview = Preview.Builder()
+                            .setResolutionSelector(previewResolutionSelector)
+                            .setTargetRotation(displayRotation)
+                            .build()
+                            .also {
+                                it.surfaceProvider = targetView.surfaceProvider
+                            }
                         cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview) to usingFront
                     }
                     if (previewOnly.isSuccess) {
@@ -678,21 +719,26 @@ fun CameraStudioScreen(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(StudioObsidian)
+            .background(Color.Black)
     ) {
         val isLandscapeLayout = maxWidth > maxHeight
         val density = LocalDensity.current
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val containerHeightPx = with(density) { maxHeight.toPx() }
 
-        // Camera Viewfinder (always kept mounted so retry can rebind cleanly)
+        // Camera Viewfinder (FIT_CENTER shows 100% of the recorded frame with zero cropping)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 PreviewView(ctx).apply {
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                    scaleType = PreviewView.ScaleType.FIT_CENTER
                     implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                     previewView = this
+                }
+            },
+            update = { view ->
+                if (view.scaleType != PreviewView.ScaleType.FIT_CENTER) {
+                    view.scaleType = PreviewView.ScaleType.FIT_CENTER
                 }
             }
         )
