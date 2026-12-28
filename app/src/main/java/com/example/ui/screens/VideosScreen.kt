@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -75,6 +77,7 @@ import com.example.R
 import com.example.data.local.RecordedVideoEntity
 import com.example.media.FormatUtils
 import com.example.ui.theme.StudioObsidian
+import com.example.ui.viewmodel.PendingDraft
 import com.example.ui.viewmodel.StudioViewModel
 import java.io.File
 
@@ -95,9 +98,11 @@ fun VideosScreen(
 ) {
     val context = LocalContext.current
     val videos by viewModel.videos.collectAsStateWithLifecycle()
+    val recoverableDrafts by viewModel.recoverableDrafts.collectAsStateWithLifecycle()
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf(VideoFilter.ALL) }
     var videoPendingDelete by remember { mutableStateOf<RecordedVideoEntity?>(null) }
+    var draftPendingDelete by remember { mutableStateOf<PendingDraft?>(null) }
 
     val filteredVideos by remember(videos, searchQuery, selectedFilter) {
         derivedStateOf {
@@ -229,6 +234,15 @@ fun VideosScreen(
             }
         }
 
+        if (recoverableDrafts.isNotEmpty()) {
+            RecoverableDraftsSection(
+                drafts = recoverableDrafts,
+                onReview = { viewModel.openRecoveredDraft(it) },
+                onDiscard = { draftPendingDelete = it },
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+            )
+        }
+
         if (videos.isEmpty()) {
             VideosEmptyState(onGoToStudio = onGoToStudio)
         } else if (filteredVideos.isEmpty()) {
@@ -301,6 +315,151 @@ fun VideosScreen(
                 }
             }
         )
+    }
+
+    draftPendingDelete?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { draftPendingDelete = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Descartar gravação pendente?") },
+            text = {
+                Text("Esta gravação ainda não foi salva na galeria. Se descartar, ela será apagada permanentemente.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.discardRecoveredDraft(draft)
+                        draftPendingDelete = null
+                    }
+                ) {
+                    Text(
+                        text = stringResource(R.string.videos_delete),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { draftPendingDelete = null }) {
+                    Text(stringResource(R.string.videos_cancel))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun RecoverableDraftsSection(
+    drafts: List<PendingDraft>,
+    onReview: (PendingDraft) -> Unit,
+    onDiscard: (PendingDraft) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.28f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.72f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("videos_recovery_section")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (drafts.size == 1) {
+                            "1 gravação salva aguardando revisão"
+                        } else {
+                            "${drafts.size} gravações salvas aguardando revisão"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Guardadas com segurança mesmo após sair do app.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            drafts.take(3).forEachIndexed { index, draft ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = draft.defaultTitle.ifBlank { "Gravação pendente" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    if (draft.durationMs > 0L) {
+                                        append(FormatUtils.formatDuration(draft.durationMs))
+                                        append(" • ")
+                                    }
+                                    append(draft.resolutionLabel)
+                                    append(if (draft.isLandscape) " • Horizontal" else " • Vertical")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = { onReview(draft) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.tertiary
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("review_recovered_draft_$index")
+                        ) {
+                            Text("Revisar", style = MaterialTheme.typography.labelLarge)
+                        }
+
+                        IconButton(
+                            onClick = { onDiscard(draft) },
+                            modifier = Modifier.testTag("discard_recovered_draft_$index")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Descartar gravação pendente",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

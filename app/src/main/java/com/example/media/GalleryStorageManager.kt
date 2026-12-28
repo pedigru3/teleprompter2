@@ -13,9 +13,12 @@ import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Properties
 
 data class SavedGalleryResult(
     val mediaUri: String,
@@ -25,35 +28,135 @@ data class SavedGalleryResult(
     val thumbnailPath: String
 )
 
+data class RecoverableDraftInfo(
+    val filePath: String,
+    val resolutionLabel: String,
+    val isLandscape: Boolean,
+    val durationMs: Long,
+    val micUsed: String,
+    val scriptTitle: String,
+    val defaultTitle: String,
+    val createdAt: Long
+)
+
 class GalleryStorageManager(private val context: Context) {
 
-    private val draftsDir: File
-        get() = File(context.cacheDir, "drafts").apply { mkdirs() }
+    /**
+     * Durable internal storage directory (never wiped by Android cache cleaner!).
+     * Holds unreviewed recordings and raw recovery files until the user explicitly
+     * saves to the public Gallery or discards them.
+     */
+    private val recoveryDir: File
+        get() = File(context.filesDir, "recordings_recovery").apply { mkdirs() }
+
+    private val legacyCacheDraftsDir: File
+        get() = File(context.cacheDir, "drafts")
 
     private val thumbsDir: File
-        get() = File(context.cacheDir, "thumbs").apply { mkdirs() }
+        get() = File(context.filesDir, "thumbs").apply { mkdirs() }
 
-    fun createDraftVideoFile(): File {
-        val filename = "focoscript_draft_${System.currentTimeMillis()}.mp4"
-        return File(draftsDir, filename)
+    fun createRawVideoFile(timestamp: Long = System.currentTimeMillis()): File {
+        return File(recoveryDir, "raw_video_$timestamp.mp4")
     }
+
+    fun createRawAudioFile(timestamp: Long = System.currentTimeMillis()): File {
+        return File(recoveryDir, "raw_audio_$timestamp.m4a")
+    }
+
+    fun createDraftVideoFile(timestamp: Long = System.currentTimeMillis()): File {
+        return File(recoveryDir, "focoscript_draft_$timestamp.mp4")
+    }
+
+    fun writeDraftMetadata(info: RecoverableDraftInfo) {
+        runCatching {
+            val videoFile = File(info.filePath)
+            val metaFile = File(videoFile.parentFile, "${videoFile.name}.meta")
+            val props = Properties().apply {
+                setProperty("resolution", info.resolutionLabel)
+                setProperty("isLandscape", info.isLandscape.toString())
+                setProperty("durationMs", info.durationMs.toString())
+                setProperty("micUsed", info.micUsed)
+                setProperty("scriptTitle", info.scriptTitle)
+                setProperty("defaultTitle", info.defaultTitle)
+                setProperty("createdAt", info.createdAt.toString())
+            }
+            FileOutputStream(metaFile).use { out ->
+                props.store(out, "FocoScript recovery metadata")
+            }
+        }
+    }
+
+    /**
+     * Scans both durable recoveryDir and legacy cacheDir/drafts for any playable video
+     * left unsaved (e.g. after app crash, accidental exit, or interrupted muxing).
+     */
+    suspend fun loadRecoverableDrafts(excludePaths: Set<String> = emptySet()): List<RecoverableDraftInfo> =
+        withContext(Dispatchers.IO) {
+            val candidates = mutableListOf<File>()
+            recoveryDir.listFiles()?.forEach { file ->
+                if (file.extension.equals("mp4", ignoreCase = true) &&
+                    file.length() > 16_384L &&
+                    file.absolutePath !in excludePaths
+                ) {
+                    candidates.add(file)
+                }
+            }
+            if (legacyCacheDraftsDir.exists()) {
+                legacyCacheDraftsDir.listFiles()?.forEach { file ->
+                    if (file.extension.equals("mp4", ignoreCase = true) &&
+                        file.length() > 16_384L &&
+                        file.absolutePath !in excludePaths
+                    ) {
+                        candidates.add(file)
+                    }
+                }
+            }
+
+            candidates.sortedByDescending { it.lastModified() }.map { file ->
+                val metaFile = File(file.parentFile, "${file.name}.meta")
+                val props = Properties()
+                if (metaFile.exists()) {
+                    runCatching {
+                        FileInputStream(metaFile).use { props.load(it) }
+                    }
+                }
+                val duration = props.getProperty("durationMs")?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                    ?: extractVideoDurationMs(file.absolutePath)
+                val isLand = props.getProperty("isLandscape")?.toBooleanStrictOrNull()
+                    ?: inferIsLandscape(file.absolutePath)
+                val resolution = props.getProperty("resolution")?.takeIf { it.isNotBlank() }
+                    ?: inferResolutionLabel(file.absolutePath)
+                val scriptTitle = props.getProperty("scriptTitle").orEmpty()
+                val defaultTitle = props.getProperty("defaultTitle")?.takeIf { it.isNotBlank() }
+                    ?: "Recuperado ${FormatUtils.formatShortDate(file.lastModified()).replace("/", "")}"
+                val micUsed = props.getProperty("micUsed")?.takeIf { it.isNotBlank() }
+                    ?: if (file.name.startsWith("raw_video_")) "Vídeo recuperado" else "Áudio do estúdio"
+                val createdAt = props.getProperty("createdAt")?.toLongOrNull() ?: file.lastModified()
+
+                RecoverableDraftInfo(
+                    filePath = file.absolutePath,
+                    resolutionLabel = resolution,
+                    isLandscape = isLand,
+                    durationMs = duration,
+                    micUsed = micUsed,
+                    scriptTitle = scriptTitle,
+                    defaultTitle = defaultTitle,
+                    createdAt = createdAt
+                )
+            }
+        }
 
     fun deleteDraft(path: String) {
         if (path.isBlank()) return
         runCatching {
             val file = File(path)
-            if (file.exists() && file.absolutePath.startsWith(draftsDir.absolutePath)) {
-                file.delete()
-            }
-        }
-    }
-
-    fun clearStaleDrafts(excludePath: String = "") {
-        runCatching {
-            draftsDir.listFiles()?.forEach { file ->
-                if (file.absolutePath != excludePath) {
-                    file.delete()
-                }
+            val allowed = file.absolutePath.startsWith(recoveryDir.absolutePath) ||
+                file.absolutePath.startsWith(legacyCacheDraftsDir.absolutePath)
+            if (allowed) {
+                if (file.exists()) file.delete()
+                val metaFile = File(file.parentFile, "${file.name}.meta")
+                if (metaFile.exists()) metaFile.delete()
             }
         }
     }
@@ -65,7 +168,7 @@ class GalleryStorageManager(private val context: Context) {
         runCatching {
             val draftFile = File(draftPath)
             require(draftFile.exists() && draftFile.length() > 0L) {
-                "Arquivo de vídeo temporário não encontrado."
+                "Arquivo de vídeo não encontrado."
             }
 
             val safeTitle = sanitizeFilename(displayTitle).ifBlank {
@@ -73,10 +176,14 @@ class GalleryStorageManager(private val context: Context) {
             }
             val fileName = "$safeTitle.mp4"
             val durationMs = extractVideoDurationMs(draftFile.absolutePath)
-            val thumbnailPath = generateThumbnail(draftFile.absolutePath, "thumb_${System.currentTimeMillis()}.jpg")
+            val thumbnailPath = generateThumbnail(
+                draftFile.absolutePath,
+                "thumb_${System.currentTimeMillis()}.jpg"
+            )
 
             val resultUri: Uri
             var storedFilePath = ""
+            val copyBufferSize = 64 * 1024
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -90,9 +197,12 @@ class GalleryStorageManager(private val context: Context) {
                     ?: error("Não foi possível criar entrada na galeria.")
 
                 try {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        FileInputStream(draftFile).use { input ->
-                            input.copyTo(out)
+                    resolver.openOutputStream(uri)?.use { rawOut ->
+                        BufferedOutputStream(rawOut, copyBufferSize).use { out ->
+                            BufferedInputStream(FileInputStream(draftFile), copyBufferSize).use { input ->
+                                input.copyTo(out, copyBufferSize)
+                                out.flush()
+                            }
                         }
                     } ?: error("Não foi possível abrir fluxo de saída na galeria.")
 
@@ -111,9 +221,10 @@ class GalleryStorageManager(private val context: Context) {
                     "FocoScript"
                 ).apply { mkdirs() }
                 val destFile = File(targetDir, fileName)
-                FileInputStream(draftFile).use { input ->
-                    FileOutputStream(destFile).use { output ->
-                        input.copyTo(output)
+                BufferedOutputStream(FileOutputStream(destFile), copyBufferSize).use { out ->
+                    BufferedInputStream(FileInputStream(draftFile), copyBufferSize).use { input ->
+                        input.copyTo(out, copyBufferSize)
+                        out.flush()
                     }
                 }
                 storedFilePath = destFile.absolutePath
@@ -131,8 +242,8 @@ class GalleryStorageManager(private val context: Context) {
             }
 
             val sizeBytes = draftFile.length()
-            // Remove temporary draft after verified save
-            runCatching { draftFile.delete() }
+            // Only remove durable draft + metadata sidecar AFTER verified save to gallery
+            deleteDraft(draftFile.absolutePath)
 
             SavedGalleryResult(
                 mediaUri = resultUri.toString(),
@@ -176,6 +287,43 @@ class GalleryStorageManager(private val context: Context) {
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
         } catch (_: Throwable) {
             0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun inferIsLandscape(path: String): Boolean {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val displayW = if (rot == 90 || rot == 270) h else w
+            val displayH = if (rot == 90 || rot == 270) w else h
+            displayW >= displayH
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun inferResolutionLabel(path: String): String {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val maxDim = maxOf(w, h)
+            when {
+                maxDim >= 3000 -> "4K"
+                maxDim >= 1700 -> "1080p"
+                maxDim >= 1000 -> "720p"
+                else -> "480p"
+            }
+        } catch (_: Throwable) {
+            "1080p"
         } finally {
             runCatching { retriever.release() }
         }

@@ -13,6 +13,11 @@ import com.example.data.preferences.StudioSettings
 import com.example.di.AppContainer
 import com.example.media.FormatUtils
 import com.example.media.MicInputOption
+import com.example.media.RecoverableDraftInfo
+import com.example.media.StudioAudioRecorder
+import com.example.media.VideoAudioMuxer
+import java.io.File
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -22,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class CameraQualityOption(
     val code: String,          // "UHD", "FHD", "HD", "SD"
@@ -90,8 +96,16 @@ class StudioViewModel(
     private val _has4kSupport = MutableStateFlow(false)
     val has4kSupport: StateFlow<Boolean> = _has4kSupport.asStateFlow()
 
+    val studioAudioRecorder = StudioAudioRecorder()
+
+    private val _isMuxingAudio = MutableStateFlow(false)
+    val isMuxingAudio: StateFlow<Boolean> = _isMuxingAudio.asStateFlow()
+
     private val _pendingDraft = MutableStateFlow<PendingDraft?>(null)
     val pendingDraft: StateFlow<PendingDraft?> = _pendingDraft.asStateFlow()
+
+    private val _recoverableDrafts = MutableStateFlow<List<PendingDraft>>(emptyList())
+    val recoverableDrafts: StateFlow<List<PendingDraft>> = _recoverableDrafts.asStateFlow()
 
     private val _saveDraftState = MutableStateFlow<SaveDraftState>(SaveDraftState.Idle)
     val saveDraftState: StateFlow<SaveDraftState> = _saveDraftState.asStateFlow()
@@ -99,10 +113,13 @@ class StudioViewModel(
     private val _events = MutableSharedFlow<StudioEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
+    private var activeRawVideoPath: String = ""
+    private var activeRawAudioPath: String = ""
+
     init {
         viewModelScope.launch {
             repository.ensureStarterScriptsSeeded()
-            galleryStorageManager.clearStaleDrafts()
+            refreshRecoverableDrafts()
         }
         audioInputManager.startMonitoringDevices()
     }
@@ -110,6 +127,22 @@ class StudioViewModel(
     override fun onCleared() {
         audioInputManager.stopMonitoringDevices()
         super.onCleared()
+    }
+
+    fun refreshRecoverableDrafts() {
+        viewModelScope.launch {
+            val excluded = buildSet {
+                if (activeRawVideoPath.isNotBlank()) add(activeRawVideoPath)
+                _pendingDraft.value?.filePath?.let { add(it) }
+            }
+            val found = galleryStorageManager.loadRecoverableDrafts(excluded)
+            _recoverableDrafts.value = found.map { it.toPendingDraft() }
+        }
+    }
+
+    fun registerActiveRecordingFiles(videoPath: String, audioPath: String) {
+        activeRawVideoPath = videoPath
+        activeRawAudioPath = audioPath
     }
 
     fun updateSupportedQualities(qualities: List<Quality>) {
@@ -183,28 +216,149 @@ class StudioViewModel(
         }
     }
 
-    fun onRecordingCompleted(
-        filePath: String,
+    /**
+     * Runs inside viewModelScope + NonCancellable so even if the user accidentally taps Home,
+     * switches apps, or rotates while a long 4K video is finalizing, the video is ALWAYS safely
+     * muxed, persisted with metadata in durable internal storage, and opened for preview.
+     */
+    fun finalizeRecordingSafely(
+        rawVideoPath: String,
+        hadAudio: Boolean,
         isLandscape: Boolean,
         durationMs: Long,
-        micUsed: String
+        micUsed: String,
+        finalizeErrorMessage: String? = null
     ) {
-        val currentScriptTitle = activeScript.value?.title.orEmpty()
-        val qualityLabel = _selectedQuality.value.shortLabel
-        val draft = PendingDraft(
-            filePath = filePath,
-            resolutionLabel = qualityLabel,
-            isLandscape = isLandscape,
-            durationMs = durationMs.coerceAtLeast(
-                galleryStorageManager.extractVideoDurationMs(filePath)
-            ),
-            micUsed = micUsed,
-            scriptTitle = currentScriptTitle,
-            defaultTitle = FormatUtils.defaultVideoTitle(currentScriptTitle)
-        )
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                val audioResult = if (hadAudio) {
+                    _isMuxingAudio.value = true
+                    studioAudioRecorder.stopAndAwait()
+                } else {
+                    null
+                }
+
+                val rawVideoFile = File(rawVideoPath)
+                val videoExistsAndUsable = rawVideoFile.exists() && rawVideoFile.length() > 16_384L
+
+                if (!videoExistsAndUsable) {
+                    _isMuxingAudio.value = false
+                    activeRawVideoPath = ""
+                    activeRawAudioPath = ""
+                    audioResult?.file?.let { runCatching { it.delete() } }
+                    _events.emit(
+                        StudioEvent.ShowMessage(
+                            finalizeErrorMessage?.let { "Erro na gravação: ${it.take(70)}" }
+                                ?: "Não foi possível concluir a gravação."
+                        )
+                    )
+                    return@withContext
+                }
+
+                val currentScriptTitle = activeScript.value?.title.orEmpty()
+                val qualityLabel = _selectedQuality.value.shortLabel
+                val defaultTitle = FormatUtils.defaultVideoTitle(currentScriptTitle)
+
+                // Immediately write durable metadata sidecar next to raw video BEFORE muxing,
+                // so even a power-loss crash during muxing preserves the recording!
+                val initialDuration = durationMs.coerceAtLeast(
+                    galleryStorageManager.extractVideoDurationMs(rawVideoPath)
+                )
+                galleryStorageManager.writeDraftMetadata(
+                    RecoverableDraftInfo(
+                        filePath = rawVideoPath,
+                        resolutionLabel = qualityLabel,
+                        isLandscape = isLandscape,
+                        durationMs = initialDuration,
+                        micUsed = micUsed,
+                        scriptTitle = currentScriptTitle,
+                        defaultTitle = defaultTitle,
+                        createdAt = System.currentTimeMillis()
+                    )
+                )
+
+                val finalPath: String
+                val finalMicLabel: String
+
+                if (hadAudio && audioResult?.file != null && audioResult.hasSamples) {
+                    val mergedFile = galleryStorageManager.createDraftVideoFile()
+                    val mergeResult = VideoAudioMuxer.merge(
+                        videoFile = rawVideoFile,
+                        audioFile = audioResult.file,
+                        outputFile = mergedFile
+                    )
+                    if (mergeResult.isSuccess) {
+                        finalPath = mergedFile.absolutePath
+                        finalMicLabel = micUsed
+                        // Only delete raw video/audio AFTER verified merged output exists!
+                        galleryStorageManager.deleteDraft(rawVideoPath)
+                        runCatching { audioResult.file.delete() }
+                    } else {
+                        runCatching { mergedFile.delete() }
+                        runCatching { audioResult.file.delete() }
+                        finalPath = rawVideoPath
+                        finalMicLabel = "Vídeo salvo (sem áudio mesclado)"
+                        _events.emit(
+                            StudioEvent.ShowMessage(
+                                "Vídeo preservado com segurança (falha ao mesclar faixa de áudio)."
+                            )
+                        )
+                    }
+                } else {
+                    if (hadAudio && !audioResult?.errorMessage.isNullOrBlank()) {
+                        _events.emit(
+                            StudioEvent.ShowMessage("Aviso áudio: ${audioResult?.errorMessage?.take(60)}")
+                        )
+                    }
+                    finalPath = rawVideoPath
+                    finalMicLabel = if (hadAudio) "Sem áudio" else micUsed
+                }
+
+                val finalDuration = durationMs.coerceAtLeast(
+                    galleryStorageManager.extractVideoDurationMs(finalPath)
+                )
+
+                val draftInfo = RecoverableDraftInfo(
+                    filePath = finalPath,
+                    resolutionLabel = qualityLabel,
+                    isLandscape = isLandscape,
+                    durationMs = finalDuration,
+                    micUsed = finalMicLabel,
+                    scriptTitle = currentScriptTitle,
+                    defaultTitle = defaultTitle,
+                    createdAt = System.currentTimeMillis()
+                )
+                galleryStorageManager.writeDraftMetadata(draftInfo)
+
+                activeRawVideoPath = ""
+                activeRawAudioPath = ""
+                _isMuxingAudio.value = false
+
+                val draft = draftInfo.toPendingDraft()
+                _pendingDraft.value = draft
+                _saveDraftState.value = SaveDraftState.Idle
+                refreshRecoverableDrafts()
+
+                if (!finalizeErrorMessage.isNullOrBlank()) {
+                    _events.emit(
+                        StudioEvent.ShowMessage("Gravação encerrada e salva com segurança para revisão!")
+                    )
+                }
+                _events.emit(StudioEvent.OpenDraftPreview(draft))
+            }
+        }
+    }
+
+    fun openRecoveredDraft(draft: PendingDraft) {
         _pendingDraft.value = draft
         _saveDraftState.value = SaveDraftState.Idle
         _events.tryEmit(StudioEvent.OpenDraftPreview(draft))
+    }
+
+    fun discardRecoveredDraft(draft: PendingDraft) {
+        galleryStorageManager.deleteDraft(draft.filePath)
+        refreshRecoverableDrafts()
+        _events.tryEmit(StudioEvent.ShowMessage("Rascunho descartado"))
     }
 
     fun savePendingDraftToGallery(title: String) {
@@ -235,6 +389,7 @@ class StudioViewModel(
                     )
                     _pendingDraft.value = null
                     _saveDraftState.value = SaveDraftState.Idle
+                    refreshRecoverableDrafts()
                     _events.emit(StudioEvent.ShowMessage("Vídeo salvo na galeria!"))
                     _events.emit(StudioEvent.SavedToGallery(videoId))
                 },
@@ -254,9 +409,20 @@ class StudioViewModel(
         }
         _pendingDraft.value = null
         _saveDraftState.value = SaveDraftState.Idle
+        refreshRecoverableDrafts()
         _events.tryEmit(StudioEvent.ShowMessage("Gravação descartada"))
         _events.tryEmit(StudioEvent.DraftDiscarded)
     }
+
+    private fun RecoverableDraftInfo.toPendingDraft() = PendingDraft(
+        filePath = filePath,
+        resolutionLabel = resolutionLabel,
+        isLandscape = isLandscape,
+        durationMs = durationMs,
+        micUsed = micUsed,
+        scriptTitle = scriptTitle,
+        defaultTitle = defaultTitle
+    )
 
     fun observeVideo(id: Long) = repository.observeVideo(id)
 

@@ -12,9 +12,12 @@ import java.nio.ByteBuffer
 
 object VideoAudioMuxer {
 
+    private const val INITIAL_COPY_BUFFER_BYTES = 4 * 1024 * 1024 // 4 MB safe for long 4K keyframes
+
     /**
      * Losslessly merges a video-only MP4 (from CameraX) with an AAC audio M4A/MP4 track
      * while preserving exact video rotation metadata (portrait / landscape).
+     * Automatically grows the sample buffer for large 4K IDR frames.
      */
     suspend fun merge(
         videoFile: File,
@@ -27,14 +30,13 @@ object VideoAudioMuxer {
         var muxerStarted = false
 
         runCatching {
-            require(videoFile.exists() && videoFile.length() > 0L) {
+            require(videoFile.exists() && videoFile.length() > 16_384L) {
                 "Vídeo temporário inválido."
             }
             require(audioFile.exists() && audioFile.length() > 0L) {
                 "Áudio temporário inválido."
             }
 
-            // Preserve original video rotation hint so vertical videos stay vertical
             val rotationDegrees = extractRotationDegrees(videoFile)
 
             videoExtractor.setDataSource(videoFile.absolutePath)
@@ -62,17 +64,20 @@ object VideoAudioMuxer {
             muxer.start()
             muxerStarted = true
 
-            val maxVideoInput = safeMaxInputSize(videoFormat, 1024 * 1024)
-            val maxAudioInput = safeMaxInputSize(audioFormat, 256 * 1024)
-            val copyBuffer = ByteBuffer.allocate(maxOf(maxVideoInput, maxAudioInput))
+            val initialSize = maxOf(
+                INITIAL_COPY_BUFFER_BYTES,
+                safeMaxInputSize(videoFormat, INITIAL_COPY_BUFFER_BYTES),
+                safeMaxInputSize(audioFormat, 512 * 1024)
+            )
+            var copyBuffer = ByteBuffer.allocateDirect(initialSize)
             val info = MediaCodec.BufferInfo()
 
-            // Copy all video frames verbatim (zero re-encoding!)
-            copyTrack(videoExtractor, muxer, dstVideoTrack, copyBuffer, info)
-
-            // Copy all audio frames verbatim
+            copyBuffer = copyTrack(videoExtractor, muxer, dstVideoTrack, copyBuffer, info)
             copyTrack(audioExtractor, muxer, dstAudioTrack, copyBuffer, info)
 
+            require(outputFile.exists() && outputFile.length() > 16_384L) {
+                "Arquivo final mesclado ficou vazio."
+            }
             outputFile
         }.also {
             runCatching { videoExtractor.release() }
@@ -88,14 +93,24 @@ object VideoAudioMuxer {
         extractor: MediaExtractor,
         muxer: MediaMuxer,
         dstTrack: Int,
-        buffer: ByteBuffer,
+        initialBuffer: ByteBuffer,
         info: MediaCodec.BufferInfo
-    ) {
+    ): ByteBuffer {
+        var buffer = initialBuffer
         var firstPtsUs = -1L
         var lastWrittenPtsUs = -1L
         while (true) {
             buffer.clear()
-            val sampleSize = extractor.readSampleData(buffer, 0)
+            var sampleSize = try {
+                extractor.readSampleData(buffer, 0)
+            } catch (_: IllegalArgumentException) {
+                // Grow buffer dynamically if a huge 4K keyframe exceeds current capacity
+                val nextSize = (buffer.capacity() * 2).coerceAtMost(24 * 1024 * 1024)
+                if (nextSize <= buffer.capacity()) break
+                buffer = ByteBuffer.allocateDirect(nextSize)
+                extractor.readSampleData(buffer, 0)
+            }
+
             if (sampleSize < 0) break
 
             val rawPts = extractor.sampleTime
@@ -120,6 +135,7 @@ object VideoAudioMuxer {
             muxer.writeSampleData(dstTrack, buffer, info)
             extractor.advance()
         }
+        return buffer
     }
 
     private fun findTrackIndex(extractor: MediaExtractor, mimePrefix: String): Int? {

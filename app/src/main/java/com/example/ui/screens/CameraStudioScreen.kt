@@ -7,11 +7,17 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.display.DisplayManager
+import android.media.MediaRecorder
 import android.view.Display
 import android.view.Surface
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
@@ -47,10 +53,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -76,13 +84,16 @@ import androidx.compose.material.icons.filled.SubtitlesOff
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -112,13 +123,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import com.example.R
 import com.example.data.preferences.OrientationMode
 import com.example.media.FormatUtils
-import com.example.media.StudioAudioRecorder
-import com.example.media.VideoAudioMuxer
 import com.example.ui.components.FloatingTeleprompter
 import com.example.ui.components.MicPickerSheet
 import com.example.ui.components.QualityPickerSheet
@@ -130,6 +143,7 @@ import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun CameraStudioScreen(
     viewModel: StudioViewModel,
@@ -186,7 +200,9 @@ fun CameraStudioScreen(
         }
     }
 
-    val studioAudioRecorder = remember { StudioAudioRecorder() }
+    val studioAudioRecorder = viewModel.studioAudioRecorder
+    val isMuxingAudio by viewModel.isMuxingAudio.collectAsStateWithLifecycle()
+    val recoverableDrafts by viewModel.recoverableDrafts.collectAsStateWithLifecycle()
 
     // Apply Activity orientation based on user choice
     val activity = remember(context) { context.findActivity() }
@@ -197,10 +213,28 @@ fun CameraStudioScreen(
             OrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
+
+    // Hide Android system bars (Back / Home / Recents) during active recording so
+    // thumbs pressing Pause/Stop in landscape NEVER accidentally exit the app!
+    LaunchedEffect(isRecordingActive) {
+        val window = activity?.window ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(window, view)
+        if (isRecordingActive) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            activity?.window?.let { win ->
+                WindowCompat.getInsetsController(win, view)
+                    .show(WindowInsetsCompat.Type.systemBars())
+            }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            studioAudioRecorder.stopImmediate()
             viewModel.audioInputManager.stopLevelMeter()
         }
     }
@@ -216,6 +250,7 @@ fun CameraStudioScreen(
     var showPrompterSheet by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showMicSheet by remember { mutableStateOf(false) }
+    var showStopConfirmDialog by remember { mutableStateOf(false) }
 
     // CameraX handles
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
@@ -227,16 +262,28 @@ fun CameraStudioScreen(
     var requestedQualityCode by remember { mutableStateOf(settings.preferredQuality) }
 
     var isRecordingPaused by remember { mutableStateOf(false) }
-    var isMuxingAudio by remember { mutableStateOf(false) }
     var recordingDurationMs by remember { mutableLongStateOf(0L) }
     var countdownValue by remember { mutableIntStateOf(0) }
     var pendingDraftPath by remember { mutableStateOf("") }
-    var pendingAudioFile by remember { mutableStateOf<File?>(null) }
     var recordingUsedAudio by remember { mutableStateOf(false) }
+
+    // Guard accidental Back button presses during recording or finalizing
+    BackHandler(enabled = isRecordingActive || isMuxingAudio) {
+        if (isRecordingActive) {
+            showStopConfirmDialog = true
+        }
+    }
 
     // Keep local bind key synced only when user explicitly changes quality
     LaunchedEffect(selectedQuality.code) {
         requestedQualityCode = selectedQuality.code
+    }
+
+    // Refresh any unsaved/recovered drafts whenever Studio becomes idle
+    LaunchedEffect(isRecordingActive, isMuxingAudio) {
+        if (!isRecordingActive && !isMuxingAudio) {
+            viewModel.refreshRecoverableDrafts()
+        }
     }
 
     // Pre-recording VU meter (restarts cleanly whenever user changes mic selection)
@@ -290,14 +337,63 @@ fun CameraStudioScreen(
                 var lastError: Throwable? = null
 
                 for ((selector, usingFront) in candidates) {
-                    // Step 1: Query real capabilities directly WITHOUT double-binding!
-                    val supported = runCatching {
-                        val info = cameraProvider.getCameraInfo(selector)
-                        Recorder.getVideoCapabilities(info).getSupportedQualities(DynamicRange.SDR)
-                    }.getOrDefault(emptyList())
+                    val info = runCatching { cameraProvider.getCameraInfo(selector) }.getOrNull()
 
-                    if (supported.isNotEmpty()) {
-                        viewModel.updateSupportedQualities(supported)
+                    // Step 1: Check BOTH CamcorderProfile AND CodecCapabilities across all DynamicRanges!
+                    val profileCaps = info?.let {
+                        runCatching {
+                            Recorder.getVideoCapabilities(
+                                it,
+                                Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
+                            )
+                        }.getOrNull()
+                    }
+                    val codecCaps = info?.let {
+                        runCatching {
+                            Recorder.getVideoCapabilities(
+                                it,
+                                Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+                            )
+                        }.getOrNull()
+                    }
+
+                    val profileQualities = buildSet {
+                        profileCaps?.supportedDynamicRanges?.forEach { dr ->
+                            addAll(profileCaps.getSupportedQualities(dr))
+                        }
+                        if (isEmpty() && profileCaps != null) {
+                            addAll(profileCaps.getSupportedQualities(DynamicRange.SDR))
+                        }
+                    }
+
+                    val codecQualities = buildSet {
+                        codecCaps?.supportedDynamicRanges?.forEach { dr ->
+                            addAll(codecCaps.getSupportedQualities(dr))
+                        }
+                        if (isEmpty() && codecCaps != null) {
+                            addAll(codecCaps.getSupportedQualities(DynamicRange.SDR))
+                        }
+                    }
+
+                    // Also inspect raw Camera2 StreamConfigurationMap sizes to detect real 4K front sensor support
+                    val hasRaw4kOutput = info?.let {
+                        runCatching {
+                            val map = Camera2CameraInfo.from(it)
+                                .getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                            map?.getOutputSizes(MediaRecorder::class.java)
+                                ?.any { sz -> (sz.width >= 3840 && sz.height >= 2160) || (sz.width >= 2160 && sz.height >= 3840) }
+                                ?: false
+                        }.getOrDefault(false)
+                    } ?: false
+
+                    val allSupported = buildSet {
+                        addAll(profileQualities)
+                        addAll(codecQualities)
+                        if (hasRaw4kOutput) add(Quality.UHD)
+                    }.toList()
+
+                    if (allSupported.isNotEmpty()) {
+                        viewModel.updateSupportedQualities(allSupported)
                     }
 
                     val desiredQuality = when (requestedQualityCode) {
@@ -308,12 +404,28 @@ fun CameraStudioScreen(
                         else -> Quality.FHD
                     }
                     val chosenQuality = when {
-                        supported.contains(desiredQuality) -> desiredQuality
-                        supported.contains(Quality.FHD) -> Quality.FHD
-                        supported.contains(Quality.HD) -> Quality.HD
-                        supported.contains(Quality.SD) -> Quality.SD
-                        supported.isNotEmpty() -> supported.first()
+                        allSupported.contains(desiredQuality) -> desiredQuality
+                        allSupported.contains(Quality.FHD) -> Quality.FHD
+                        allSupported.contains(Quality.HD) -> Quality.HD
+                        allSupported.contains(Quality.SD) -> Quality.SD
+                        allSupported.isNotEmpty() -> allSupported.first()
                         else -> Quality.SD
+                    }
+
+                    // Use CODEC_CAPABILITIES source when chosen quality is missing from OEM CamcorderProfile!
+                    val preferCodecSource = chosenQuality !in profileQualities &&
+                        (chosenQuality in codecQualities || (chosenQuality == Quality.UHD && hasRaw4kOutput))
+
+                    val capabilitySources = if (preferCodecSource) {
+                        listOf(
+                            Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES,
+                            Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
+                        )
+                    } else {
+                        listOf(
+                            Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE,
+                            Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+                        )
                     }
 
                     val qualitySelectors = listOf(
@@ -327,41 +439,45 @@ fun CameraStudioScreen(
                         )
                     )
 
-                    // Step 2: Try Preview + VideoCapture cleanly
-                    for (qs in qualitySelectors) {
-                        val attempt = runCatching {
-                            cameraProvider.unbindAll()
-                            val preview = Preview.Builder().build().also {
-                                it.surfaceProvider = targetView.surfaceProvider
+                    // Step 2: Try Preview + VideoCapture cleanly across sources and fallback qualities
+                    for (capSource in capabilitySources) {
+                        for (qs in qualitySelectors) {
+                            val attempt = runCatching {
+                                cameraProvider.unbindAll()
+                                val preview = Preview.Builder().build().also {
+                                    it.surfaceProvider = targetView.surfaceProvider
+                                }
+                                val recorder = Recorder.Builder()
+                                    .setVideoCapabilitiesSource(capSource)
+                                    .setQualitySelector(qs)
+                                    .build()
+                                val capture = VideoCapture.withOutput(recorder)
+                                val cam = cameraProvider.bindToLifecycle(
+                                    lifecycleOwner,
+                                    selector,
+                                    preview,
+                                    capture
+                                )
+                                Triple(cam, capture, usingFront)
                             }
-                            val recorder = Recorder.Builder()
-                                .setQualitySelector(qs)
-                                .build()
-                            val capture = VideoCapture.withOutput(recorder)
-                            val cam = cameraProvider.bindToLifecycle(
-                                lifecycleOwner,
-                                selector,
-                                preview,
-                                capture
-                            )
-                            Triple(cam, capture, usingFront)
-                        }
-                        if (attempt.isSuccess) {
-                            val (cam, capture, actualFront) = attempt.getOrThrow()
-                            boundCamera = cam
-                            videoCapture = capture
-                            if (actualFront != isFrontCamera) isFrontCamera = actualFront
-                            cameraUnavailableError = null
-                            if (cam.cameraInfo.hasFlashUnit()) {
-                                cam.cameraControl.enableTorch(isTorchOn && !actualFront)
+                            if (attempt.isSuccess) {
+                                val (cam, capture, actualFront) = attempt.getOrThrow()
+                                boundCamera = cam
+                                videoCapture = capture
+                                if (actualFront != isFrontCamera) isFrontCamera = actualFront
+                                cameraUnavailableError = null
+                                if (cam.cameraInfo.hasFlashUnit()) {
+                                    cam.cameraControl.enableTorch(isTorchOn && !actualFront)
+                                } else {
+                                    isTorchOn = false
+                                }
+                                boundOk = true
+                                break
                             } else {
-                                isTorchOn = false
+                                lastError = attempt.exceptionOrNull()
                             }
-                            boundOk = true
-                            break
-                        } else {
-                            lastError = attempt.exceptionOrNull()
                         }
+                        if (boundOk) break
                     }
                     if (boundOk) break
 
@@ -413,11 +529,12 @@ fun CameraStudioScreen(
         }
         if (isMuxingAudio) return
 
-        coroutineScope.launch {
+        viewModel.viewModelScope.launch {
             // Fully release pre-recording VU meter AudioRecord before claiming mic for recording
             viewModel.audioInputManager.stopLevelMeterAndAwait()
 
-            val videoDraftFile = viewModel.galleryStorageManager.createDraftVideoFile()
+            val stamp = System.currentTimeMillis()
+            val videoDraftFile = viewModel.galleryStorageManager.createRawVideoFile(stamp)
             pendingDraftPath = videoDraftFile.absolutePath
             capture.targetRotation = getDisplayRotation()
 
@@ -425,17 +542,17 @@ fun CameraStudioScreen(
             recordingUsedAudio = useAudio
             val micUsedAtStart = if (!useAudio) "Sem áudio" else activeMicLabel
 
-            // Keep CameraX strictly video-only so it never hijacks external/wired/USB/BT mics
-            // with AudioSource.CAMCORDER. Our StudioAudioRecorder captures AudioSource.MIC with
-            // explicit setPreferredDevice(selectedMic) and merges losslessly on Finalize.
             val audioDraftFile = if (useAudio) {
-                File(context.cacheDir, "drafts").apply { mkdirs() }
-                    .let { File(it, "focoscript_audio_${System.currentTimeMillis()}.m4a") }
+                viewModel.galleryStorageManager.createRawAudioFile(stamp)
             } else {
                 null
             }
-            pendingAudioFile = audioDraftFile
+            viewModel.registerActiveRecordingFiles(
+                videoPath = videoDraftFile.absolutePath,
+                audioPath = audioDraftFile?.absolutePath.orEmpty()
+            )
 
+            // Run audio recorder strictly on viewModelScope so leaving/rotating NEVER kills it
             if (useAudio && audioDraftFile != null) {
                 val preferredDevice = viewModel.audioInputManager.resolvePreferredAudioDevice()
                 val isBt = viewModel.audioInputManager.isSelectedMicBluetooth()
@@ -443,7 +560,7 @@ fun CameraStudioScreen(
                     viewModel.emitMessage("Permissão Bluetooth necessária para microfone sem fio.")
                 }
                 studioAudioRecorder.start(
-                    scope = coroutineScope,
+                    scope = viewModel.viewModelScope,
                     targetFile = audioDraftFile,
                     preferredDevice = preferredDevice,
                     useCommunicationSource = isBt,
@@ -487,77 +604,34 @@ fun CameraStudioScreen(
                             val durationSnapshot = recordingDurationMs
                             val rawVideoPath = pendingDraftPath
                             val hadAudio = recordingUsedAudio
+                            val errorMsg = if (event.hasError()) {
+                                event.cause?.localizedMessage ?: "Código ${event.error}"
+                            } else {
+                                null
+                            }
+
                             activeRecording = null
                             isRecordingPaused = false
                             isPrompterScrolling = false
                             onRecordingStateChanged(false)
 
-                            coroutineScope.launch {
-                                val audioResult = if (hadAudio) {
-                                    isMuxingAudio = true
-                                    studioAudioRecorder.stopAndAwait()
-                                } else {
-                                    null
-                                }
-                                pendingAudioFile = null
-
-                                if (!event.hasError() && rawVideoPath.isNotBlank()) {
-                                    val rawVideoFile = File(rawVideoPath)
-                                    val finalPath = if (hadAudio && audioResult?.file != null && audioResult.hasSamples) {
-                                        val mergedFile = viewModel.galleryStorageManager.createDraftVideoFile()
-                                        val mergeResult = VideoAudioMuxer.merge(
-                                            videoFile = rawVideoFile,
-                                            audioFile = audioResult.file,
-                                            outputFile = mergedFile
-                                        )
-                                        if (mergeResult.isSuccess) {
-                                            runCatching { rawVideoFile.delete() }
-                                            runCatching { audioResult.file.delete() }
-                                            mergedFile.absolutePath
-                                        } else {
-                                            runCatching { mergedFile.delete() }
-                                            runCatching { audioResult.file.delete() }
-                                            viewModel.emitMessage("Aviso: não foi possível mesclar o áudio.")
-                                            rawVideoPath
-                                        }
-                                    } else {
-                                        if (hadAudio && !audioResult?.errorMessage.isNullOrBlank()) {
-                                            viewModel.emitMessage("Aviso áudio: ${audioResult?.errorMessage?.take(60)}")
-                                        }
-                                        rawVideoPath
-                                    }
-
-                                    isMuxingAudio = false
-                                    viewModel.onRecordingCompleted(
-                                        filePath = finalPath,
-                                        isLandscape = isLandscapeNow,
-                                        durationMs = durationSnapshot,
-                                        micUsed = if (hadAudio && audioResult?.hasSamples == true) {
-                                            micUsedAtStart
-                                        } else {
-                                            "Sem áudio"
-                                        }
-                                    )
-                                } else {
-                                    isMuxingAudio = false
-                                    viewModel.galleryStorageManager.deleteDraft(rawVideoPath)
-                                    audioResult?.file?.let { runCatching { it.delete() } }
-                                    val errDetail = event.cause?.localizedMessage
-                                    viewModel.emitMessage(
-                                        if (!errDetail.isNullOrBlank()) {
-                                            "Erro na gravação: ${errDetail.take(60)}"
-                                        } else {
-                                            context.getString(R.string.studio_error_recording)
-                                        }
-                                    )
-                                }
-                            }
+                            // NEVER delete rawVideoPath even when event.hasError() is true!
+                            // Many long recordings finalize with ERROR_SOURCE_INACTIVE on accidental exit
+                            // while the recorded MP4 file on disk is 100% intact and playable.
+                            viewModel.finalizeRecordingSafely(
+                                rawVideoPath = rawVideoPath,
+                                hadAudio = hadAudio,
+                                isLandscape = isLandscapeNow,
+                                durationMs = durationSnapshot,
+                                micUsed = micUsedAtStart,
+                                finalizeErrorMessage = errorMsg
+                            )
                         }
                     }
                 }
             }.onFailure { err ->
                 studioAudioRecorder.stopImmediate()
-                pendingAudioFile = null
+                viewModel.registerActiveRecordingFiles("", "")
                 viewModel.galleryStorageManager.deleteDraft(videoDraftFile.absolutePath)
                 viewModel.emitMessage(
                     err.localizedMessage?.take(80) ?: context.getString(R.string.studio_error_recording)
@@ -965,44 +1039,21 @@ fun CameraStudioScreen(
             }
         }
 
-        // Studio Shutter & Utility Controls (Bottom in Portrait, Right Rail in Landscape)
+        // Studio Shutter & Utility Controls (Bottom in Portrait, Safe Right Rail in Landscape)
         if (isLandscapeLayout) {
             Column(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .width(96.dp)
                     .align(Alignment.CenterEnd)
-                    .background(Color.Black.copy(alpha = 0.48f))
-                    .padding(vertical = 20.dp),
-                verticalArrangement = Arrangement.SpaceEvenly,
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    // Push controls FAR clear of Android 3-button nav bar and display cutout!
+                    .displayCutoutPadding()
+                    .navigationBarsPadding()
+                    .padding(start = 18.dp, end = 24.dp, top = 28.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                ControlCircleIcon(
-                    icon = if (showTeleprompter) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
-                    contentDescription = if (showTeleprompter) {
-                        stringResource(R.string.prompter_toggle_hide)
-                    } else {
-                        stringResource(R.string.prompter_toggle_show)
-                    },
-                    highlighted = showTeleprompter,
-                    onClick = { showTeleprompter = !showTeleprompter },
-                    tag = "toggle_prompter_button"
-                )
-
-                ShutterButton(
-                    isRecording = isRecordingActive,
-                    isCountingDown = countdownValue > 0,
-                    onClick = {
-                        if (isRecordingActive) {
-                            stopRecording()
-                        } else if (countdownValue > 0) {
-                            countdownValue = 0
-                        } else {
-                            startRecordingWithOptionalCountdown(isLandscapeNow = true)
-                        }
-                    }
-                )
-
+                // Top safe slot: Pause/Resume when recording (FAR from Android Back/Home!)
                 if (isRecordingActive) {
                     ControlCircleIcon(
                         icon = if (isRecordingPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
@@ -1025,6 +1076,34 @@ fun CameraStudioScreen(
                         tag = "switch_camera_button"
                     )
                 }
+
+                // Center slot: Big Stop/Record Shutter
+                ShutterButton(
+                    isRecording = isRecordingActive,
+                    isCountingDown = countdownValue > 0,
+                    onClick = {
+                        if (isRecordingActive) {
+                            stopRecording()
+                        } else if (countdownValue > 0) {
+                            countdownValue = 0
+                        } else {
+                            startRecordingWithOptionalCountdown(isLandscapeNow = true)
+                        }
+                    }
+                )
+
+                // Bottom safe slot: Toggle Teleprompter Visibility
+                ControlCircleIcon(
+                    icon = if (showTeleprompter) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
+                    contentDescription = if (showTeleprompter) {
+                        stringResource(R.string.prompter_toggle_hide)
+                    } else {
+                        stringResource(R.string.prompter_toggle_show)
+                    },
+                    highlighted = showTeleprompter,
+                    onClick = { showTeleprompter = !showTeleprompter },
+                    tag = "toggle_prompter_button"
+                )
             }
         } else {
             // Portrait Bottom Studio Deck
@@ -1156,6 +1235,105 @@ fun CameraStudioScreen(
                 }
             }
         }
+
+        // Recovery Banner if any unsaved/interrupted recording exists safely in storage
+        if (!isRecordingActive && !isMuxingAudio && recoverableDrafts.isNotEmpty()) {
+            val latest = recoverableDrafts.first()
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.94f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 64.dp, start = 16.dp, end = if (isLandscapeLayout) 136.dp else 16.dp)
+                    .clickable { viewModel.openRecoveredDraft(latest) }
+                    .testTag("studio_recovery_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (recoverableDrafts.size == 1) {
+                            "1 vídeo salvo aguardando revisão"
+                        } else {
+                            "${recoverableDrafts.size} vídeos salvos aguardando revisão"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                    Text(
+                        text = "Revisar",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+            }
+        }
+
+        // Non-dismissible finalizing overlay while large 4K/long video is safely muxed
+        if (isMuxingAudio) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .clickable(enabled = false) {},
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 28.dp, vertical = 22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Text(
+                            text = "Finalizando vídeo com segurança...",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Não feche o app por alguns instantes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showStopConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showStopConfirmDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Gravação em andamento") },
+            text = { Text("Deseja parar agora e abrir a pré-visualização com segurança?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showStopConfirmDialog = false
+                        stopRecording()
+                    }
+                ) {
+                    Text("Parar e revisar", color = MaterialTheme.colorScheme.secondary)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStopConfirmDialog = false }) {
+                    Text("Continuar gravando")
+                }
+            }
+        )
     }
 
     // Bottom Sheets
