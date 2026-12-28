@@ -23,6 +23,13 @@ enum class OrientationMode(val label: String) {
     AUTO("Auto")
 }
 
+enum class AntiBandingMode(val label: String) {
+    AUTO("Auto"),
+    HZ_60("60 Hz"),
+    HZ_50("50 Hz"),
+    OFF("Desl.")
+}
+
 data class StudioSettings(
     val prompterSpeed: Float = 1.4f,          // 0.3x .. 5.0x
     val fontSizeSp: Float = 24f,              // 16sp .. 48sp
@@ -36,6 +43,7 @@ data class StudioSettings(
     val showGrid: Boolean = false,
     val preferredQuality: String = "FHD",     // "UHD", "FHD", "HD", "SD"
     val orientationMode: OrientationMode = OrientationMode.PORTRAIT,
+    val antiBandingMode: AntiBandingMode = AntiBandingMode.HZ_60,
     val activeScriptId: Long = -1L,
     val prompterOffsetXFraction: Float = 0f,  // -0.4f .. 0.4f relative to container
     val prompterOffsetYFraction: Float = -0.18f, // default near top camera lens
@@ -58,6 +66,7 @@ class StudioPreferences(private val context: Context) {
         val SHOW_GRID = booleanPreferencesKey("show_grid")
         val PREFERRED_QUALITY = stringPreferencesKey("preferred_quality")
         val ORIENTATION_MODE = stringPreferencesKey("orientation_mode")
+        val ANTI_BANDING_MODE = stringPreferencesKey("anti_banding_mode")
         val ACTIVE_SCRIPT_ID = longPreferencesKey("active_script_id")
         val OFFSET_X = floatPreferencesKey("prompter_offset_x")
         val OFFSET_Y = floatPreferencesKey("prompter_offset_y")
@@ -69,6 +78,9 @@ class StudioPreferences(private val context: Context) {
         val orientName = prefs[Keys.ORIENTATION_MODE] ?: OrientationMode.PORTRAIT.name
         val orientMode = runCatching { OrientationMode.valueOf(orientName) }
             .getOrDefault(OrientationMode.PORTRAIT)
+        val abName = prefs[Keys.ANTI_BANDING_MODE] ?: AntiBandingMode.HZ_60.name
+        val abMode = runCatching { AntiBandingMode.valueOf(abName) }
+            .getOrDefault(AntiBandingMode.HZ_60)
 
         StudioSettings(
             prompterSpeed = prefs[Keys.SPEED] ?: 1.4f,
@@ -83,6 +95,7 @@ class StudioPreferences(private val context: Context) {
             showGrid = prefs[Keys.SHOW_GRID] ?: false,
             preferredQuality = prefs[Keys.PREFERRED_QUALITY] ?: "FHD",
             orientationMode = orientMode,
+            antiBandingMode = abMode,
             activeScriptId = prefs[Keys.ACTIVE_SCRIPT_ID] ?: -1L,
             prompterOffsetXFraction = prefs[Keys.OFFSET_X] ?: 0f,
             prompterOffsetYFraction = prefs[Keys.OFFSET_Y] ?: -0.18f,
@@ -108,6 +121,9 @@ class StudioPreferences(private val context: Context) {
                 orientationMode = runCatching {
                     OrientationMode.valueOf(prefs[Keys.ORIENTATION_MODE] ?: OrientationMode.PORTRAIT.name)
                 }.getOrDefault(OrientationMode.PORTRAIT),
+                antiBandingMode = runCatching {
+                    AntiBandingMode.valueOf(prefs[Keys.ANTI_BANDING_MODE] ?: AntiBandingMode.HZ_60.name)
+                }.getOrDefault(AntiBandingMode.HZ_60),
                 activeScriptId = prefs[Keys.ACTIVE_SCRIPT_ID] ?: -1L,
                 prompterOffsetXFraction = prefs[Keys.OFFSET_X] ?: 0f,
                 prompterOffsetYFraction = prefs[Keys.OFFSET_Y] ?: -0.18f,
@@ -127,6 +143,7 @@ class StudioPreferences(private val context: Context) {
             prefs[Keys.SHOW_GRID] = updated.showGrid
             prefs[Keys.PREFERRED_QUALITY] = updated.preferredQuality
             prefs[Keys.ORIENTATION_MODE] = updated.orientationMode.name
+            prefs[Keys.ANTI_BANDING_MODE] = updated.antiBandingMode.name
             prefs[Keys.ACTIVE_SCRIPT_ID] = updated.activeScriptId
             prefs[Keys.OFFSET_X] = updated.prompterOffsetXFraction.coerceIn(-0.45f, 0.45f)
             prefs[Keys.OFFSET_Y] = updated.prompterOffsetYFraction.coerceIn(-0.42f, 0.42f)

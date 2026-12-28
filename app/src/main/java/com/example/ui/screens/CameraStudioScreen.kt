@@ -8,6 +8,7 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.media.MediaRecorder
 import android.view.Display
@@ -16,12 +17,15 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -50,6 +54,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -62,6 +67,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -75,6 +81,8 @@ import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.GridOff
 import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
@@ -114,6 +122,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -122,6 +131,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -133,7 +143,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.data.preferences.AntiBandingMode
 import com.example.data.preferences.OrientationMode
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 import com.example.media.FormatUtils
 import com.example.ui.components.FloatingTeleprompter
 import com.example.ui.components.MicPickerSheet
@@ -269,6 +282,114 @@ fun CameraStudioScreen(
     var countdownValue by remember { mutableIntStateOf(0) }
     var pendingDraftPath by remember { mutableStateOf("") }
     var recordingUsedAudio by remember { mutableStateOf(false) }
+
+    // Camera exposure, focus/AE lock & anti-banding states
+    var isAeAfLocked by remember { mutableStateOf(false) }
+    var focusIndicatorOffset by remember { mutableStateOf<Offset?>(null) }
+    var focusIndicatorToken by remember { mutableIntStateOf(0) }
+    var exposureIndex by remember { mutableIntStateOf(0) }
+
+    val exposureState = boundCamera?.cameraInfo?.exposureState
+    val exposureSupported = exposureState?.isExposureCompensationSupported == true
+    val exposureMin = exposureState?.exposureCompensationRange?.lower ?: 0
+    val exposureMax = exposureState?.exposureCompensationRange?.upper ?: 0
+    val exposureStep = exposureState?.exposureCompensationStep?.toFloat() ?: 0f
+
+    fun applyCamera2Options(
+        cam: Camera,
+        antiBanding: AntiBandingMode,
+        locked: Boolean
+    ) {
+        runCatching {
+            val availableModes = Camera2CameraInfo.from(cam.cameraInfo)
+                .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+                ?.toSet()
+                .orEmpty()
+
+            val desiredMode = when (antiBanding) {
+                AntiBandingMode.AUTO -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+                AntiBandingMode.HZ_60 -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ
+                AntiBandingMode.HZ_50 -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ
+                AntiBandingMode.OFF -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
+            }
+            val effectiveMode = when {
+                availableModes.isEmpty() || desiredMode in availableModes -> desiredMode
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO in availableModes ->
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+                else -> availableModes.first()
+            }
+
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                    effectiveMode
+                )
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, locked)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, locked)
+                .build()
+
+            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(options)
+        }
+    }
+
+    fun triggerFocusAndMeter(offset: Offset, lock: Boolean) {
+        val cam = boundCamera ?: return
+        val pv = previewView ?: return
+        focusIndicatorOffset = offset
+        focusIndicatorToken++
+        runCatching {
+            val point = pv.meteringPointFactory.createPoint(offset.x, offset.y)
+            val builder = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+            if (lock) {
+                builder.disableAutoCancel()
+            } else {
+                builder.setAutoCancelDuration(3, TimeUnit.SECONDS)
+            }
+            cam.cameraControl.startFocusAndMetering(builder.build())
+        }
+        isAeAfLocked = lock
+        applyCamera2Options(cam, settings.antiBandingMode, lock)
+    }
+
+    fun toggleAeAfLock(centerX: Float, centerY: Float) {
+        val cam = boundCamera ?: return
+        if (isAeAfLocked) {
+            isAeAfLocked = false
+            runCatching { cam.cameraControl.cancelFocusAndMetering() }
+            applyCamera2Options(cam, settings.antiBandingMode, false)
+            viewModel.emitMessage("Foco e luz no automático")
+        } else {
+            val pv = previewView
+            val lockOffset = if (pv != null && pv.width > 0 && pv.height > 0) {
+                focusIndicatorOffset ?: Offset(pv.width / 2f, pv.height / 2f)
+            } else {
+                Offset(centerX, centerY)
+            }
+            triggerFocusAndMeter(lockOffset, lock = true)
+            viewModel.emitMessage("Foco e luz travados (AE/AF)")
+        }
+    }
+
+    LaunchedEffect(boundCamera) {
+        isAeAfLocked = false
+        exposureIndex = 0
+        focusIndicatorOffset = null
+    }
+
+    LaunchedEffect(boundCamera, settings.antiBandingMode, isAeAfLocked) {
+        val cam = boundCamera ?: return@LaunchedEffect
+        applyCamera2Options(cam, settings.antiBandingMode, isAeAfLocked)
+    }
+
+    LaunchedEffect(focusIndicatorToken, isAeAfLocked) {
+        if (focusIndicatorOffset != null) {
+            delay(if (isAeAfLocked) 2800L else 1900L)
+            focusIndicatorOffset = null
+        }
+    }
 
     // Guard accidental Back button presses during recording or finalizing
     BackHandler(enabled = isRecordingActive || isMuxingAudio) {
@@ -743,6 +864,66 @@ fun CameraStudioScreen(
             }
         )
 
+        // Tap-to-focus/meter & long-press-to-lock AE/AF gesture surface (below prompter & controls)
+        if (cameraUnavailableError == null && boundCamera != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(boundCamera, isAeAfLocked, settings.antiBandingMode) {
+                        detectTapGestures(
+                            onTap = { tapOffset ->
+                                triggerFocusAndMeter(tapOffset, lock = false)
+                            },
+                            onLongPress = { pressOffset ->
+                                triggerFocusAndMeter(pressOffset, lock = true)
+                                viewModel.emitMessage("Foco e luz travados (AE/AF)")
+                            }
+                        )
+                    }
+            )
+        }
+
+        // Animated Focus / Exposure Reticle
+        focusIndicatorOffset?.let { pos ->
+            val reticleSizePx = with(density) { 68.dp.roundToPx() }
+            val ringColor = if (isAeAfLocked) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.secondary
+            }
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            (pos.x - reticleSizePx / 2f).roundToInt(),
+                            (pos.y - reticleSizePx / 2f).roundToInt()
+                        )
+                    }
+                    .size(68.dp)
+                    .border(2.dp, ringColor, RoundedCornerShape(14.dp)),
+                contentAlignment = Alignment.TopEnd
+            ) {
+                if (isAeAfLocked) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier
+                            .offset(x = 6.dp, y = (-6).dp)
+                            .size(20.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "AE/AF travado",
+                                tint = Color.Black,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (cameraUnavailableError != null) {
             Box(
                 modifier = Modifier
@@ -1053,6 +1234,26 @@ fun CameraStudioScreen(
                     }
                 }
 
+                // AE/AF Focus & Exposure Lock button (available idle AND during recording!)
+                if (boundCamera != null) {
+                    IconButton(
+                        onClick = {
+                            toggleAeAfLock(containerWidthPx / 2f, containerHeightPx / 2f)
+                        },
+                        modifier = Modifier.testTag("ae_af_lock_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isAeAfLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                            contentDescription = if (isAeAfLocked) {
+                                "Destravar foco e luz"
+                            } else {
+                                "Travar foco e luz"
+                            },
+                            tint = if (isAeAfLocked) MaterialTheme.colorScheme.tertiary else Color.White
+                        )
+                    }
+                }
+
                 if (!isRecordingActive) {
                     IconButton(
                         onClick = { viewModel.updateSettings { it.copy(showGrid = !it.showGrid) } },
@@ -1081,6 +1282,39 @@ fun CameraStudioScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // Subtle status pill when Focus & Exposure (AE/AF) are locked
+        if (isAeAfLocked && !isMuxingAudio) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.9f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(top = 60.dp, start = 14.dp)
+                    .clickable { toggleAeAfLock(containerWidthPx / 2f, containerHeightPx / 2f) }
+                    .testTag("ae_af_locked_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "AE/AF travado • ${settings.antiBandingMode.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
                 }
             }
         }
@@ -1404,7 +1638,28 @@ fun CameraStudioScreen(
             selected = selectedQuality,
             has4k = has4kSupport,
             isFrontCamera = isFrontCamera,
+            antiBandingMode = settings.antiBandingMode,
+            exposureSupported = exposureSupported,
+            exposureMin = exposureMin,
+            exposureMax = exposureMax,
+            exposureIndex = exposureIndex,
+            exposureStep = exposureStep,
+            isAeAfLocked = isAeAfLocked,
             onSelect = viewModel::selectQuality,
+            onSelectAntiBanding = { mode ->
+                viewModel.selectAntiBanding(mode)
+                boundCamera?.let { applyCamera2Options(it, mode, isAeAfLocked) }
+            },
+            onExposureChange = { idx ->
+                exposureIndex = idx
+                runCatching { boundCamera?.cameraControl?.setExposureCompensationIndex(idx) }
+            },
+            onToggleAeAfLock = {
+                toggleAeAfLock(
+                    centerX = (previewView?.width ?: 0) / 2f,
+                    centerY = (previewView?.height ?: 0) / 2f
+                )
+            },
             onDismiss = { showQualitySheet = false }
         )
     }

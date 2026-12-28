@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.RecordedVideoEntity
 import com.example.data.local.TeleprompterScriptEntity
+import com.example.data.preferences.AntiBandingMode
 import com.example.data.preferences.OrientationMode
 import com.example.data.preferences.StudioSettings
 import com.example.di.AppContainer
@@ -165,6 +166,10 @@ class StudioViewModel(
 
     fun selectOrientation(mode: OrientationMode) {
         updateSettings { it.copy(orientationMode = mode) }
+    }
+
+    fun selectAntiBanding(mode: AntiBandingMode) {
+        updateSettings { it.copy(antiBandingMode = mode) }
     }
 
     fun selectMic(deviceId: Int) {

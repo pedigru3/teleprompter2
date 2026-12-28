@@ -61,8 +61,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material3.TextButton
 import com.example.R
 import com.example.data.local.TeleprompterScriptEntity
+import com.example.data.preferences.AntiBandingMode
 import com.example.data.preferences.StudioSettings
 import com.example.media.FormatUtils
 import com.example.media.MicInputOption
@@ -562,7 +564,17 @@ fun QualityPickerSheet(
     selected: CameraQualityOption,
     has4k: Boolean,
     isFrontCamera: Boolean,
+    antiBandingMode: AntiBandingMode,
+    exposureSupported: Boolean,
+    exposureMin: Int,
+    exposureMax: Int,
+    exposureIndex: Int,
+    exposureStep: Float,
+    isAeAfLocked: Boolean,
     onSelect: (CameraQualityOption) -> Unit,
+    onSelectAntiBanding: (AntiBandingMode) -> Unit,
+    onExposureChange: (Int) -> Unit,
+    onToggleAeAfLock: () -> Unit,
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(
@@ -573,6 +585,7 @@ fun QualityPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .navigationBarsPadding()
                 .padding(bottom = 24.dp),
@@ -654,6 +667,91 @@ fun QualityPickerSheet(
                             )
                         }
                     }
+                }
+            }
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant,
+                modifier = Modifier.padding(vertical = 4.dp)
+            )
+
+            // Anti-banding (eliminates dark rolling bands from LED/fluorescent lights)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Anti-tremulação (Luz / Hz)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = "Reduz ondas pretas de lâmpadas LED ou fluorescentes. No Brasil, o padrão é 60 Hz.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AntiBandingMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = antiBandingMode == mode,
+                            onClick = { onSelectAntiBanding(mode) },
+                            label = { Text(mode.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.secondary
+                            ),
+                            modifier = Modifier.testTag("antibanding_chip_${mode.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+
+            // Focus & Exposure Lock toggle
+            ToggleSettingRow(
+                label = "Travar foco e luz (AE/AF Lock)",
+                checked = isAeAfLocked,
+                onCheckedChange = { onToggleAeAfLock() }
+            )
+
+            // Exposure Compensation (EV)
+            if (exposureSupported && exposureMin < exposureMax) {
+                val evValue = exposureIndex * exposureStep
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Exposição (Brilho)",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = String.format("%+.1f EV", evValue),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            if (exposureIndex != 0) {
+                                TextButton(onClick = { onExposureChange(0) }) {
+                                    Text("Zerar")
+                                }
+                            }
+                        }
+                    }
+                    Slider(
+                        value = exposureIndex.toFloat(),
+                        onValueChange = { onExposureChange(it.roundToInt().coerceIn(exposureMin, exposureMax)) },
+                        valueRange = exposureMin.toFloat()..exposureMax.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.secondary,
+                            activeTrackColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("exposure_slider")
+                    )
                 }
             }
         }
