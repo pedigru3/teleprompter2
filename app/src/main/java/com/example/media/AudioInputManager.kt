@@ -139,25 +139,56 @@ class AudioInputManager(private val context: Context) {
         val options = _availableMics.value
         updateActiveLabel(options, deviceId)
 
-        val chosen = options.firstOrNull { it.id == deviceId }
-        if (chosen == null || chosen.kind == MicKind.AUTO || chosen.kind == MicKind.BUILT_IN) {
-            clearRouting()
-            return
-        }
-
-        if (chosen.kind == MicKind.BLUETOOTH) {
-            routeToBluetoothIfPossible(deviceId)
+        val preferred = resolvePreferredAudioDevice()
+        if (preferred != null && mapDeviceKind(preferred.type) == MicKind.BLUETOOTH) {
+            routeToBluetoothIfPossible(preferred.id)
         } else {
-            // USB and Wired mics are automatically prioritized by Android recording pipelines
             clearRouting()
         }
     }
 
+    /**
+     * Resolves the exact AudioDeviceInfo to record from.
+     * In Auto mode (-1), explicitly prioritizes USB -> Wired/P2 -> Bluetooth -> Built-in
+     * so external microphones are never bypassed in favor of the phone's camera mic.
+     */
+    fun resolvePreferredAudioDevice(): AudioDeviceInfo? {
+        val inputs = runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        }.getOrDefault(emptyArray())
+
+        val chosenId = _selectedMicId.value
+        if (chosenId != -1) {
+            return inputs.firstOrNull { it.id == chosenId }
+        }
+
+        // Priority order for Auto mode
+        val priority = listOf(MicKind.USB, MicKind.WIRED, MicKind.BLUETOOTH, MicKind.BUILT_IN)
+        for (kind in priority) {
+            val match = inputs.firstOrNull { mapDeviceKind(it.type) == kind }
+            if (match != null) return match
+        }
+        return null
+    }
+
+    fun isSelectedMicBluetooth(): Boolean {
+        val info = resolvePreferredAudioDevice() ?: return false
+        return mapDeviceKind(info.type) == MicKind.BLUETOOTH
+    }
+
+    fun hasBluetoothPermissionNeeded(context: android.content.Context): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.BLUETOOTH_CONNECT
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
     private fun updateActiveLabel(options: List<MicInputOption>, selectedId: Int) {
         val label = if (selectedId == -1) {
-            val external = options.firstOrNull {
-                it.kind == MicKind.USB || it.kind == MicKind.WIRED || it.kind == MicKind.BLUETOOTH
-            }
+            val external = options.firstOrNull { it.kind == MicKind.USB }
+                ?: options.firstOrNull { it.kind == MicKind.WIRED }
+                ?: options.firstOrNull { it.kind == MicKind.BLUETOOTH }
             external?.label ?: "Microfone interno"
         } else {
             options.firstOrNull { it.id == selectedId }?.label ?: "Automático"
@@ -167,6 +198,7 @@ class AudioInputManager(private val context: Context) {
 
     private fun routeToBluetoothIfPossible(deviceId: Int) {
         runCatching {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val target = audioManager.availableCommunicationDevices.firstOrNull { it.id == deviceId }
                     ?: audioManager.availableCommunicationDevices.firstOrNull {
@@ -196,6 +228,9 @@ class AudioInputManager(private val context: Context) {
                     audioManager.stopBluetoothSco()
                 }
             }
+            if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
         }
     }
 
@@ -215,9 +250,20 @@ class AudioInputManager(private val context: Context) {
             )
             if (minBuffer <= 0) return@launch
 
+            val preferred = resolvePreferredAudioDevice()
+            val isBt = preferred != null && mapDeviceKind(preferred.type) == MicKind.BLUETOOTH
+            if (isBt) {
+                routeToBluetoothIfPossible(preferred.id)
+            }
+            val source = if (isBt) {
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            } else {
+                MediaRecorder.AudioSource.MIC
+            }
+
             val recorder = runCatching {
                 AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
+                    source,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -231,14 +277,8 @@ class AudioInputManager(private val context: Context) {
             }
 
             try {
-                // Prefer chosen device if supported
-                val chosenId = _selectedMicId.value
-                if (chosenId != -1) {
-                    val info = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                        .firstOrNull { it.id == chosenId }
-                    if (info != null) {
-                        runCatching { recorder.setPreferredDevice(info) }
-                    }
+                if (preferred != null) {
+                    runCatching { recorder.setPreferredDevice(preferred) }
                 }
 
                 recorder.startRecording()
@@ -267,9 +307,12 @@ class AudioInputManager(private val context: Context) {
     }
 
     fun updateExternalAmplitude(amplitude: Double) {
-        // CameraX AudioStats.audioAmplitude returns value in 0.0..1.0
         val boosted = (amplitude.toFloat() * 1.4f).coerceIn(0f, 1f)
         _micLevel.value = boosted
+    }
+
+    fun updateLiveLevel(level: Float) {
+        _micLevel.value = level.coerceIn(0f, 1f)
     }
 
     fun stopLevelMeter() {
@@ -283,13 +326,15 @@ class AudioInputManager(private val context: Context) {
         meterJob = null
         job?.cancel()
         runCatching { job?.join() }
+        // Brief pause allows AudioFlinger to finish releasing hardware session on OEM phones
+        delay(80L)
         _micLevel.value = 0f
     }
 
     private fun mapDeviceKind(type: Int): MicKind? {
         return when (type) {
-            AudioDeviceInfo.TYPE_WIRED_HEADSET -> MicKind.WIRED
-            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> MicKind.USB
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_LINE_ANALOG -> MicKind.WIRED
+            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY -> MicKind.USB
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> MicKind.BLUETOOTH
             AudioDeviceInfo.TYPE_BUILTIN_MIC -> MicKind.BUILT_IN
             else -> {

@@ -117,6 +117,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.preferences.OrientationMode
 import com.example.media.FormatUtils
+import com.example.media.StudioAudioRecorder
+import com.example.media.VideoAudioMuxer
 import com.example.ui.components.FloatingTeleprompter
 import com.example.ui.components.MicPickerSheet
 import com.example.ui.components.QualityPickerSheet
@@ -124,6 +126,7 @@ import com.example.ui.components.TeleprompterSettingsSheet
 import com.example.ui.theme.StudioObsidian
 import com.example.ui.theme.TallyRed
 import com.example.ui.viewmodel.StudioViewModel
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -172,6 +175,19 @@ fun CameraStudioScreen(
         hasAudioPermission = grants[Manifest.permission.RECORD_AUDIO] == true || hasAudioPermission
     }
 
+    val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.audioInputManager.refreshDevices()
+            viewModel.selectMic(selectedMicId)
+        } else {
+            viewModel.emitMessage("Permissão Bluetooth necessária para usar microfone sem fio.")
+        }
+    }
+
+    val studioAudioRecorder = remember { StudioAudioRecorder() }
+
     // Apply Activity orientation based on user choice
     val activity = remember(context) { context.findActivity() }
     LaunchedEffect(settings.orientationMode) {
@@ -184,6 +200,7 @@ fun CameraStudioScreen(
     DisposableEffect(Unit) {
         onDispose {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            studioAudioRecorder.stopImmediate()
             viewModel.audioInputManager.stopLevelMeter()
         }
     }
@@ -210,18 +227,21 @@ fun CameraStudioScreen(
     var requestedQualityCode by remember { mutableStateOf(settings.preferredQuality) }
 
     var isRecordingPaused by remember { mutableStateOf(false) }
+    var isMuxingAudio by remember { mutableStateOf(false) }
     var recordingDurationMs by remember { mutableLongStateOf(0L) }
     var countdownValue by remember { mutableIntStateOf(0) }
     var pendingDraftPath by remember { mutableStateOf("") }
+    var pendingAudioFile by remember { mutableStateOf<File?>(null) }
+    var recordingUsedAudio by remember { mutableStateOf(false) }
 
     // Keep local bind key synced only when user explicitly changes quality
     LaunchedEffect(selectedQuality.code) {
         requestedQualityCode = selectedQuality.code
     }
 
-    // Pre-recording VU meter (stops cleanly right before VideoCapture starts recording)
-    LaunchedEffect(hasAudioPermission, isRecordingActive, isMicMuted) {
-        if (hasAudioPermission && !isRecordingActive && !isMicMuted) {
+    // Pre-recording VU meter (restarts cleanly whenever user changes mic selection)
+    LaunchedEffect(hasAudioPermission, isRecordingActive, isMicMuted, selectedMicId, isMuxingAudio) {
+        if (hasAudioPermission && !isRecordingActive && !isMicMuted && !isMuxingAudio) {
             viewModel.audioInputManager.startLevelMeter(this, true)
         } else if (!isRecordingActive) {
             viewModel.audioInputManager.stopLevelMeter()
@@ -391,23 +411,50 @@ fun CameraStudioScreen(
             viewModel.emitMessage("Câmera indisponível para gravar neste dispositivo.")
             return
         }
+        if (isMuxingAudio) return
 
         coroutineScope.launch {
-            // Fully release AudioRecord VU meter before CameraX claims the microphone
+            // Fully release pre-recording VU meter AudioRecord before claiming mic for recording
             viewModel.audioInputManager.stopLevelMeterAndAwait()
 
-            val draftFile = viewModel.galleryStorageManager.createDraftVideoFile()
-            pendingDraftPath = draftFile.absolutePath
+            val videoDraftFile = viewModel.galleryStorageManager.createDraftVideoFile()
+            pendingDraftPath = videoDraftFile.absolutePath
             capture.targetRotation = getDisplayRotation()
 
-            val outputOptions = FileOutputOptions.Builder(draftFile).build()
-            var pendingRecording = capture.output.prepareRecording(context, outputOptions)
             val useAudio = hasAudioPermission && !isMicMuted
-            if (useAudio) {
-                pendingRecording = pendingRecording.withAudioEnabled()
+            recordingUsedAudio = useAudio
+            val micUsedAtStart = if (!useAudio) "Sem áudio" else activeMicLabel
+
+            // Keep CameraX strictly video-only so it never hijacks external/wired/USB/BT mics
+            // with AudioSource.CAMCORDER. Our StudioAudioRecorder captures AudioSource.MIC with
+            // explicit setPreferredDevice(selectedMic) and merges losslessly on Finalize.
+            val audioDraftFile = if (useAudio) {
+                File(context.cacheDir, "drafts").apply { mkdirs() }
+                    .let { File(it, "focoscript_audio_${System.currentTimeMillis()}.m4a") }
+            } else {
+                null
+            }
+            pendingAudioFile = audioDraftFile
+
+            if (useAudio && audioDraftFile != null) {
+                val preferredDevice = viewModel.audioInputManager.resolvePreferredAudioDevice()
+                val isBt = viewModel.audioInputManager.isSelectedMicBluetooth()
+                if (isBt && viewModel.audioInputManager.hasBluetoothPermissionNeeded(context)) {
+                    viewModel.emitMessage("Permissão Bluetooth necessária para microfone sem fio.")
+                }
+                studioAudioRecorder.start(
+                    scope = coroutineScope,
+                    targetFile = audioDraftFile,
+                    preferredDevice = preferredDevice,
+                    useCommunicationSource = isBt,
+                    onAmplitude = { level ->
+                        viewModel.audioInputManager.updateLiveLevel(level)
+                    }
+                )
             }
 
-            val micUsedAtStart = if (!useAudio) "Sem áudio" else activeMicLabel
+            val outputOptions = FileOutputOptions.Builder(videoDraftFile).build()
+            val pendingRecording = capture.output.prepareRecording(context, outputOptions)
 
             runCatching {
                 activeRecording = pendingRecording.start(ContextCompat.getMainExecutor(context)) { event ->
@@ -423,53 +470,95 @@ fun CameraStudioScreen(
                         is VideoRecordEvent.Status -> {
                             val nanos = event.recordingStats.recordedDurationNanos
                             recordingDurationMs = nanos / 1_000_000L
-                            if (useAudio) {
-                                viewModel.audioInputManager.updateExternalAmplitude(
-                                    event.recordingStats.audioStats.audioAmplitude
-                                )
-                            }
                         }
                         is VideoRecordEvent.Pause -> {
                             isRecordingPaused = true
                             isPrompterScrolling = false
+                            studioAudioRecorder.pause()
                         }
                         is VideoRecordEvent.Resume -> {
                             isRecordingPaused = false
+                            studioAudioRecorder.resume()
                             if (settings.autoScrollOnRecord && showTeleprompter) {
                                 isPrompterScrolling = true
                             }
                         }
                         is VideoRecordEvent.Finalize -> {
                             val durationSnapshot = recordingDurationMs
-                            val savedPath = pendingDraftPath
+                            val rawVideoPath = pendingDraftPath
+                            val hadAudio = recordingUsedAudio
                             activeRecording = null
                             isRecordingPaused = false
                             isPrompterScrolling = false
                             onRecordingStateChanged(false)
 
-                            if (!event.hasError() && savedPath.isNotBlank()) {
-                                viewModel.onRecordingCompleted(
-                                    filePath = savedPath,
-                                    isLandscape = isLandscapeNow,
-                                    durationMs = durationSnapshot,
-                                    micUsed = micUsedAtStart
-                                )
-                            } else {
-                                viewModel.galleryStorageManager.deleteDraft(savedPath)
-                                val errDetail = event.cause?.localizedMessage
-                                viewModel.emitMessage(
-                                    if (!errDetail.isNullOrBlank()) {
-                                        "Erro na gravação: ${errDetail.take(60)}"
+                            coroutineScope.launch {
+                                val audioResult = if (hadAudio) {
+                                    isMuxingAudio = true
+                                    studioAudioRecorder.stopAndAwait()
+                                } else {
+                                    null
+                                }
+                                pendingAudioFile = null
+
+                                if (!event.hasError() && rawVideoPath.isNotBlank()) {
+                                    val rawVideoFile = File(rawVideoPath)
+                                    val finalPath = if (hadAudio && audioResult?.file != null && audioResult.hasSamples) {
+                                        val mergedFile = viewModel.galleryStorageManager.createDraftVideoFile()
+                                        val mergeResult = VideoAudioMuxer.merge(
+                                            videoFile = rawVideoFile,
+                                            audioFile = audioResult.file,
+                                            outputFile = mergedFile
+                                        )
+                                        if (mergeResult.isSuccess) {
+                                            runCatching { rawVideoFile.delete() }
+                                            runCatching { audioResult.file.delete() }
+                                            mergedFile.absolutePath
+                                        } else {
+                                            runCatching { mergedFile.delete() }
+                                            runCatching { audioResult.file.delete() }
+                                            viewModel.emitMessage("Aviso: não foi possível mesclar o áudio.")
+                                            rawVideoPath
+                                        }
                                     } else {
-                                        context.getString(R.string.studio_error_recording)
+                                        if (hadAudio && !audioResult?.errorMessage.isNullOrBlank()) {
+                                            viewModel.emitMessage("Aviso áudio: ${audioResult?.errorMessage?.take(60)}")
+                                        }
+                                        rawVideoPath
                                     }
-                                )
+
+                                    isMuxingAudio = false
+                                    viewModel.onRecordingCompleted(
+                                        filePath = finalPath,
+                                        isLandscape = isLandscapeNow,
+                                        durationMs = durationSnapshot,
+                                        micUsed = if (hadAudio && audioResult?.hasSamples == true) {
+                                            micUsedAtStart
+                                        } else {
+                                            "Sem áudio"
+                                        }
+                                    )
+                                } else {
+                                    isMuxingAudio = false
+                                    viewModel.galleryStorageManager.deleteDraft(rawVideoPath)
+                                    audioResult?.file?.let { runCatching { it.delete() } }
+                                    val errDetail = event.cause?.localizedMessage
+                                    viewModel.emitMessage(
+                                        if (!errDetail.isNullOrBlank()) {
+                                            "Erro na gravação: ${errDetail.take(60)}"
+                                        } else {
+                                            context.getString(R.string.studio_error_recording)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }.onFailure { err ->
-                viewModel.galleryStorageManager.deleteDraft(draftFile.absolutePath)
+                studioAudioRecorder.stopImmediate()
+                pendingAudioFile = null
+                viewModel.galleryStorageManager.deleteDraft(videoDraftFile.absolutePath)
                 viewModel.emitMessage(
                     err.localizedMessage?.take(80) ?: context.getString(R.string.studio_error_recording)
                 )
@@ -478,7 +567,7 @@ fun CameraStudioScreen(
     }
 
     fun startRecordingWithOptionalCountdown(isLandscapeNow: Boolean) {
-        if (isRecordingActive || countdownValue > 0) return
+        if (isRecordingActive || countdownValue > 0 || isMuxingAudio) return
         val secs = settings.countdownSeconds
         if (secs <= 0) {
             beginActualRecording(isLandscapeNow)
@@ -947,21 +1036,30 @@ fun CameraStudioScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Active Script / Mic tiny indicator line when idle
-                if (!isRecordingActive) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${activeMicLabel} • ${String.format("%.1fx", settings.prompterSpeed)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.72f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                // Active Mic & Speed indicator line (visible both idle and recording)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val statusText = when {
+                        isMuxingAudio -> "Sincronizando áudio..."
+                        isRecordingActive && !isMicMuted && hasAudioPermission ->
+                            "Gravando áudio: $activeMicLabel"
+                        isRecordingActive -> "Gravando sem áudio"
+                        else -> "$activeMicLabel • ${String.format("%.1fx", settings.prompterSpeed)}"
                     }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isRecordingActive && !isMicMuted && hasAudioPermission) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            Color.White.copy(alpha = 0.72f)
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 Row(
@@ -1094,7 +1192,15 @@ fun CameraStudioScreen(
             micLevel = micLevel,
             isMuted = isMicMuted,
             onToggleMute = { isMicMuted = !isMicMuted },
-            onSelectMic = { id -> viewModel.selectMic(id) },
+            onSelectMic = { id ->
+                viewModel.selectMic(id)
+                val chosenKind = availableMics.firstOrNull { it.id == id }?.kind
+                if (chosenKind == com.example.media.MicKind.BLUETOOTH &&
+                    viewModel.audioInputManager.hasBluetoothPermissionNeeded(context)
+                ) {
+                    bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                }
+            },
             onDismiss = { showMicSheet = false }
         )
     }
