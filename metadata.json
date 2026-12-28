@@ -1,0 +1,6 @@
+{
+  "name": "FocoScript",
+  "description": "Estúdio de gravação de vídeo vertical e horizontal com teleprompter flutuante, ajuste de velocidade e tamanho, 4K/Full HD, suporte a microfones, pré-visualização antes de salvar e gerenciador de vídeos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

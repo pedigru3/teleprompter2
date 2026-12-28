@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="draft_videos" path="drafts/" />
+    <external-files-path name="saved_movies" path="Movies/" />
+</paths>

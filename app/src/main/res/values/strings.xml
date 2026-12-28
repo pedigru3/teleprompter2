@@ -1,0 +1,110 @@
+<resources>
+    <string name="app_name">FocoScript</string>
+
+    <!-- Navigation -->
+    <string name="nav_studio">Estúdio</string>
+    <string name="nav_scripts">Roteiros</string>
+    <string name="nav_videos">Vídeos</string>
+
+    <!-- Permissions -->
+    <string name="perm_title">Acesso à câmera e microfone</string>
+    <string name="perm_desc">O FocoScript precisa da câmera e do microfone para gravar seus vídeos com teleprompter e monitorar o áudio em tempo real.</string>
+    <string name="perm_button">Permitir acesso</string>
+    <string name="perm_camera_missing">Câmera indisponível neste dispositivo.</string>
+
+    <!-- Studio / Camera -->
+    <string name="studio_rec">GRAV</string>
+    <string name="studio_paused">PAUSADO</string>
+    <string name="studio_orient_portrait">Vertical</string>
+    <string name="studio_orient_landscape">Horizontal</string>
+    <string name="studio_orient_auto">Auto</string>
+    <string name="studio_switch_camera">Trocar câmera</string>
+    <string name="studio_flash">Flash</string>
+    <string name="studio_grid">Grade</string>
+    <string name="studio_record_start">Iniciar gravação</string>
+    <string name="studio_record_stop">Parar gravação</string>
+    <string name="studio_quality_title">Resolução do vídeo</string>
+    <string name="studio_quality_subtitle">Exibindo apenas formatos suportados por esta câmera</string>
+    <string name="studio_mic_title">Microfone</string>
+    <string name="studio_mic_auto">Automático (sistema)</string>
+    <string name="studio_mic_muted">Microfone silenciado</string>
+    <string name="studio_mic_active">Captando áudio</string>
+    <string name="studio_countdown_title">Contagem regressiva</string>
+    <string name="studio_auto_scroll">Rolar texto ao gravar</string>
+    <string name="studio_error_recording">Não foi possível concluir a gravação.</string>
+
+    <!-- Teleprompter -->
+    <string name="prompter_toggle_show">Mostrar teleprompter</string>
+    <string name="prompter_toggle_hide">Ocultar teleprompter</string>
+    <string name="prompter_settings">Ajustes do teleprompter</string>
+    <string name="prompter_play">Reproduzir rolagem</string>
+    <string name="prompter_pause">Pausar rolagem</string>
+    <string name="prompter_reset">Voltar ao início</string>
+    <string name="prompter_center">Centralizar</string>
+    <string name="prompter_speed">Velocidade</string>
+    <string name="prompter_font_size">Tamanho do texto</string>
+    <string name="prompter_bg_color">Cor de fundo</string>
+    <string name="prompter_opacity">Opacidade</string>
+    <string name="prompter_text_color">Cor do texto</string>
+    <string name="prompter_mirror">Modo espelho</string>
+    <string name="prompter_guide">Linha guia</string>
+    <string name="prompter_drag_hint">Arraste para mover • Canto para redimensionar</string>
+    <string name="prompter_edit_quick">Editar texto</string>
+    <string name="prompter_choose_script">Trocar roteiro</string>
+
+    <!-- Preview before save -->
+    <string name="preview_title">Pré-visualização</string>
+    <string name="preview_subtitle">Revise antes de salvar na galeria</string>
+    <string name="preview_video_name_label">Título do vídeo</string>
+    <string name="preview_save_gallery">Salvar na Galeria</string>
+    <string name="preview_discard">Descartar</string>
+    <string name="preview_saving">Salvando...</string>
+    <string name="preview_saved_msg">Vídeo salvo na galeria com sucesso!</string>
+    <string name="preview_discard_confirm_title">Descartar gravação?</string>
+    <string name="preview_discard_confirm_body">Este vídeo ainda não foi salvo na galeria e será apagado permanentemente.</string>
+    <string name="preview_keep_reviewing">Continuar revisando</string>
+    <string name="preview_save_error">Erro ao salvar na galeria.</string>
+    <string name="preview_play_pause">Reproduzir ou pausar</string>
+    <string name="preview_mute_toggle">Ativar ou desativar som</string>
+
+    <!-- Saved Videos -->
+    <string name="videos_title">Vídeos Gravados</string>
+    <string name="videos_search_hint">Buscar por título ou roteiro...</string>
+    <string name="videos_empty_title">Nenhum vídeo salvo ainda</string>
+    <string name="videos_empty_desc">Grave com o teleprompter no Estúdio e salve suas melhores tomadas na galeria.</string>
+    <string name="videos_go_studio">Ir para o Estúdio</string>
+    <string name="videos_filter_all">Todos</string>
+    <string name="videos_filter_vertical">Vertical</string>
+    <string name="videos_filter_horizontal">Horizontal</string>
+    <string name="videos_filter_4k">4K</string>
+    <string name="videos_filter_fhd">Full HD</string>
+    <string name="videos_share">Compartilhar</string>
+    <string name="videos_rename">Renomear</string>
+    <string name="videos_delete">Excluir</string>
+    <string name="videos_delete_confirm_title">Excluir vídeo?</string>
+    <string name="videos_delete_confirm_body">O arquivo será removido do app e da galeria do aparelho.</string>
+    <string name="videos_cancel">Cancelar</string>
+    <string name="videos_save">Salvar</string>
+    <string name="videos_notes_label">Anotações</string>
+    <string name="videos_detail_title">Detalhes do Vídeo</string>
+    <string name="videos_saved_count">%1$d vídeos</string>
+    <string name="videos_missing_file">Arquivo não encontrado na galeria.</string>
+
+    <!-- Scripts -->
+    <string name="scripts_title">Meus Roteiros</string>
+    <string name="scripts_search_hint">Buscar roteiros...</string>
+    <string name="scripts_new">Novo roteiro</string>
+    <string name="scripts_edit_title">Editar roteiro</string>
+    <string name="scripts_new_title">Criar roteiro</string>
+    <string name="scripts_field_title">Título</string>
+    <string name="scripts_field_content">Texto do teleprompter</string>
+    <string name="scripts_use_in_studio">Usar no Estúdio</string>
+    <string name="scripts_empty_title">Crie seu primeiro roteiro</string>
+    <string name="scripts_empty_desc">Prepare sua fala aqui e carregue diretamente no teleprompter antes de gravar.</string>
+    <string name="scripts_words_count">%1$d palavras</string>
+    <string name="scripts_est_time">~%1$s de leitura</string>
+    <string name="scripts_delete_confirm_title">Excluir roteiro?</string>
+    <string name="scripts_delete_confirm_body">Esta ação não pode ser desfeita.</string>
+    <string name="scripts_active_badge">No estúdio</string>
+    <string name="scripts_duplicate">Duplicar</string>
+</resources>
